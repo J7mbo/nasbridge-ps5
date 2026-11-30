@@ -1378,6 +1378,16 @@ int main(int argc, char **argv)
                       space_now.destinations[1].path == "/mnt/usb0/homebrew" &&
                       space_now.destinations[1].free == 1500000000000ull,
                   "with only mounts listed: Internal storage, then the drive's homebrew folder");
+            const std::string kraken_reply =
+                R"({"drives":[{"mount":"/data","kind":"internal","total":1000000000000,"free":700000000000},{"mount":"/mnt/usb0","kind":"usb","total":2000000000000,"free":1500000000000}]})";
+            space_now = kraken_storage_from_json(kraken_reply);
+            merge_destinations(&space_now);
+            check(space_now.known && space_now.free == 700000000000ull &&
+                      space_now.drives == std::vector<std::string>{"/mnt/usb0"} &&
+                      space_now.destinations.size() == 2 &&
+                      space_now.destinations[0].free == 700000000000ull &&
+                      space_now.destinations[1].free == 1500000000000ull,
+                  "Kraken Mount reports internal and USB free space");
             // A newer one lists the drive's top and its homebrew folder: one choice.
             const std::string new_reply =
                 "{\"mounts\": [{\"mount_point\": \"/user\", \"total_bytes\": 900000000000, "

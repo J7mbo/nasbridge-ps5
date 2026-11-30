@@ -97,14 +97,15 @@ struct StorageSpace
 // Asks NASBridge's own process (no ShadowMountPlus): system calls only.
 StorageSpace internal_storage();
 
-// Asks ShadowMountPlus (blocks up to ~15 s when it doesn't answer: call from
-// a worker thread).
+// For tests: the free space of console storage in a /api/v1/storage reply.
+StorageSpace storage_from_json(const std::string &json);
+
+// Asks ShadowMountPlus. When Kraken Mount owns ShadowMountPlus's compatibility
+// port, falls back to its local web API.
 StorageSpace shadowmount_storage();
 
-// For tests: the free space of the console's storage in a /api/v1/storage
-// reply, or why there is none in space->how. Its drives are the mounts on
-// /mnt/usbN and /mnt/extN.
-StorageSpace storage_from_json(const std::string &json);
+// For tests: free space and mounted drives from Kraken Mount's /api/state reply.
+StorageSpace kraken_storage_from_json(const std::string &json);
 
 // Whether the drive `path` is on is plugged in. Paths that aren't on a drive
 // (Internal storage), and any path while the drives aren't known, count as
