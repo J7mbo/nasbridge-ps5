@@ -461,6 +461,58 @@ StorageSpace storage_from_json(const std::string &json)
     return space;
 }
 
+StorageSpace kraken_storage_from_json(const std::string &json)
+{
+    StorageSpace space;
+    space.asked = true;
+    if (json_value(json.data(), json.data() + json.size(), "drives") == nullptr)
+    {
+        space.how = "kraken: no drives";
+        return space;
+    }
+    space.drives_known = true;
+    json_objects(json, "drives",
+                 [&](const char *from, const char *to)
+                 {
+                     std::uint64_t total = 0;
+                     std::uint64_t free = 0;
+                     const std::string mount = json_text(from, to, "mount");
+                     if (!json_number(from, to, "total", &total) ||
+                         !json_number(from, to, "free", &free) || free > total)
+                         return;
+                     if (mount == "/data" && total >= 16ull * 1024 * 1024 * 1024)
+                     {
+                         space.known = true;
+                         space.free = free;
+                         space.total = total;
+                         space.how = "kraken /data";
+                         return;
+                     }
+                     if (!mount.empty() && drive_of(mount) == mount)
+                     {
+                         space.drives.push_back(mount);
+                         space.drive_space.push_back({mount, free, total, false, ""});
+                     }
+                 });
+    if (!space.known)
+        space.how = "kraken: no internal drive";
+    return space;
+}
+
+StorageSpace kraken_storage()
+{
+    Connection local;
+    local.host = "127.0.0.1";
+    local.port = 8097;
+    const HttpReply reply = http_request(local, "GET", "/api/state", "", "", 256u * 1024u);
+    if (reply.connected && reply.status == 200)
+        return kraken_storage_from_json(reply.body);
+    StorageSpace space;
+    space.asked = true;
+    space.how = "kraken: not answering";
+    return space;
+}
+
 StorageSpace shadowmount_storage()
 {
     Connection local;
@@ -469,25 +521,30 @@ StorageSpace shadowmount_storage()
     const HttpReply reply = http_request(local, "POST", "/api/v1/storage",
                                          "Content-Type: application/json\r\n", "{}",
                                          256u * 1024u);
+    if (reply.connected && reply.status == 200)
+        return storage_from_json(reply.body);
+
+    // Kraken Mount replaces ShadowMountPlus's game endpoints on port 10101,
+    // but exposes storage only through its web API on port 8097.
+    StorageSpace kraken = kraken_storage();
+    if (kraken.known)
+        return kraken;
+
+    StorageSpace space;
+    space.asked = true;
     if (!reply.connected)
     {
-        StorageSpace space;
-        space.asked = true;
         char text[96];
         std::snprintf(text, sizeof(text), "shadowmount: not answering (e%d)", reply.error);
         space.how = text;
-        return space;
     }
-    if (reply.status != 200)
+    else
     {
-        StorageSpace space;
-        space.asked = true;
         char text[96];
         std::snprintf(text, sizeof(text), "shadowmount: status %d", reply.status);
         space.how = text;
-        return space;
     }
-    return storage_from_json(reply.body);
+    return space;
 }
 
 std::string drive_of(const std::string &path)
