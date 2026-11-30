@@ -132,6 +132,51 @@ bool smp_games(std::vector<SmpGame> *games, std::string *why)
     return true;
 }
 
+bool ps4mount_games_from_json(const std::string &json, std::vector<SmpGame> *games)
+{
+    games->clear();
+    if (json_value(json.data(), json.data() + json.size(), "games") == nullptr)
+        return false;
+    json_objects(json, "games",
+                 [&](const char *from, const char *to)
+                 {
+                     const std::string state = json_text(from, to, "state");
+                     if (state != "ready" && state != "running" && state != "internal")
+                         return;
+                     SmpGame game;
+                     game.title_id = json_text(from, to, "title_id");
+                     game.title_name = json_text(from, to, "name");
+                     game.path = json_text(from, to, "source");
+                     game.source_type = "ps4mount";
+                     game.installed = true;
+                     game.mounted = state == "running";
+                     game.supports_uninstall = false;
+                     if (!game.title_id.empty())
+                         games->push_back(std::move(game));
+                 });
+    return true;
+}
+
+bool ps4mount_games(std::vector<SmpGame> *games, std::string *why)
+{
+    Connection local;
+    local.host = "127.0.0.1";
+    local.port = 8770;
+    const HttpReply reply = http_request(local, "GET", "/api/games", "", "", 4u * 1024u * 1024u);
+    if (!reply.connected)
+    {
+        *why = "PS4Mount isn't answering";
+        return false;
+    }
+    if (reply.status < 200 || reply.status >= 300 ||
+        !ps4mount_games_from_json(reply.body, games))
+    {
+        *why = "PS4Mount sent no game list";
+        return false;
+    }
+    return true;
+}
+
 bool smp_scan(bool reset_attempts, std::string *why, std::string *deferred)
 {
     std::string json;

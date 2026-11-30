@@ -225,6 +225,15 @@ int main(int argc, char **argv)
               copy_loader_port = ports + 6, copier_port = ports + 7;
     const int smp_port = 10110 + part;
     set_smp_port(smp_port);
+    {
+        std::vector<SmpGame> games;
+        check(ps4mount_games_from_json(
+                  R"({"games":[{"title_id":"CUSA00001","name":"Mounted","source":"/mnt/usb0/ps4/CUSA00001","state":"ready"},{"title_id":"CUSA00002","name":"Removed","state":"removed"},{"title_id":"CUSA00003","name":"Native","state":"internal"}]})",
+                  &games) &&
+                  games.size() == 2 && games[0].title_id == "CUSA00001" &&
+                  !games[0].supports_uninstall && games[1].title_id == "CUSA00003",
+              "PS4Mount reports registered titles without claiming its delete operation");
+    }
     if (g_work[0] != '/')
     {
         // Absolute, as on the PS5: the copy helper only takes absolute paths.
@@ -1899,7 +1908,7 @@ int main(int argc, char **argv)
                 }
                 wait_for(transfers, stopped, 120);
                 const QueueStatus q = transfers.queue();
-                check(q.state == QueueState::idle && q.finished_entry == "Game.pkg" &&
+                check(q.state == QueueState::idle && q.finished_entry == "Game.pkg" && q.finished_install &&
                           installed_same(nas + "/games/Game.pkg", ps5root + "/installed.pkg"),
                       "the installer gets the whole package, range by range", q.message);
                 check(noted(notes(), "Pkg Game is on the PS5: its installer is finishing the install."), "a finished install is announced");
@@ -1926,6 +1935,33 @@ int main(int argc, char **argv)
                           read_text(ps5root + "/uninstalled.txt").find("PPSA04444") == std::string::npos,
                       "removing it uninstalls nothing: the PS5 never took it");
                 std::remove((ps5root + "/installed.pkg").c_str());
+            }
+
+            // A package can also use the regular image-copy path: it lands in
+            // the chosen destination and never reaches the PS5 installer.
+            {
+                NasGame package;
+                package.entry = "Game.pkg";
+                package.image = true;
+                package.image_path = "Game.pkg";
+                package.title_id = "PPSA04444";
+                package.size = (40u << 20) + 12345;
+                Transfers transfers;
+                transfers.set_space_check(space);
+                check(transfers.enqueue(connection, package, "Pkg Copy", dest, &why, false, false),
+                      "a package can be queued for copy only", why);
+                {
+                    const QueueStatus queued = transfers.queue();
+                    check(queued.entries.size() == 1 && !queued.entries[0].package,
+                          "a copy-only package isn't an install");
+                }
+                wait_for(transfers, stopped, 120);
+                const QueueStatus copied = transfers.queue();
+                check(copied.state == QueueState::idle && !copied.finished_install &&
+                          same(nas + "/games/Game.pkg", dest + "/Game.pkg") &&
+                          !there(ps5root + "/installed.pkg"),
+                      "a copy-only package arrives intact without installation", copied.message);
+                clean("Game.pkg");
             }
             notes();
 

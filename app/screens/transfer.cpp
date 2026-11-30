@@ -616,6 +616,7 @@ struct Transfers::Shared
     std::map<std::string, float> discarded;
     std::string finished_entry;
     std::string finished_destination;
+    bool finished_install = false;
     std::vector<QueueStatus::Waiting> waiting_for_close;
     bool worker = false;            // the queue's thread is running
     Connection connection;          // the NAS the queue copies from
@@ -2710,6 +2711,7 @@ void run_queue(const SharedPtr &shared)
                             shared->queue.erase(shared->queue.begin() + static_cast<long>(i));
                     shared->finished_entry = head.plan.entry;
                     shared->finished_destination = head.plan.destination;
+                    shared->finished_install = true;
                     shared->phase = TransferState::idle;
                     shared->save();
                 }
@@ -2735,13 +2737,18 @@ void run_queue(const SharedPtr &shared)
                         shared->queue.erase(shared->queue.begin() + static_cast<long>(i));
                 shared->finished_entry = head.plan.entry;
                 shared->finished_destination = head.plan.destination;
+                shared->finished_install = false;
                 if (copier.held_back())
                     shared->waiting_for_close.push_back(
                         {head.plan.entry, head.plan.destination});
                 shared->phase = TransferState::idle;
                 shared->save();
             }
-            std::string after = ". The game will be on your home screen shortly.";
+            std::string after;
+            if (is_package_name(head.plan.name))
+                after = ". You can now install it or use a payload to mount it.";
+            else
+                after = ". The game will be on your home screen shortly.";
             if (!why.empty())
                 after = ". " + why;
             else if (copier.held_back())
@@ -3378,7 +3385,8 @@ bool ends_with(const std::string &text, const std::string &tail)
 } // namespace
 
 bool Transfers::enqueue(const Connection &connection, const NasGame &game, const std::string &title,
-                        const std::string &destination, std::string *why, bool on_ps5)
+                        const std::string &destination, std::string *why, bool on_ps5,
+                        bool install_package)
 {
     std::lock_guard<std::mutex> hold(shared_->lock);
     if (shared_->item(game.entry) != nullptr)
@@ -3403,7 +3411,7 @@ bool Transfers::enqueue(const Connection &connection, const NasGame &game, const
     plan.title = title;
     plan.title_id = game.title_id;
     plan.image = game.image;
-    plan.package = game.image && is_package_name(game.image_path);
+    plan.package = install_package && game.image && is_package_name(game.image_path);
     if (plan.package && game.size_known && game.size == 0)
     {
         *why = "This package is empty";
@@ -3436,7 +3444,10 @@ bool Transfers::enqueue(const Connection &connection, const NasGame &game, const
         shared_->removal = TransferStatus{};
     shared_->connection = connection;
     if (shared_->finished_entry == game.entry)
+    {
         shared_->finished_entry.clear();
+        shared_->finished_install = false;
+    }
     auto &waiting = shared_->waiting_for_close;
     waiting.erase(std::remove_if(waiting.begin(), waiting.end(),
                                  [&](const QueueStatus::Waiting &item)
@@ -3596,7 +3607,10 @@ bool Transfers::remove_installed(const std::string &title_id, const std::string 
     shared_->removal = status;
     // A game just copied stops counting as on its way to the home screen.
     if (shared_->finished_entry == entry)
+    {
         shared_->finished_entry.clear();
+        shared_->finished_install = false;
+    }
     auto &waiting = shared_->waiting_for_close;
     waiting.erase(std::remove_if(waiting.begin(), waiting.end(),
                                  [&](const QueueStatus::Waiting &item) { return item.entry == entry; }),
@@ -3649,6 +3663,7 @@ QueueStatus Transfers::queue() const
     status.discarded = shared_->discarded;
     status.finished_entry = shared_->finished_entry;
     status.finished_destination = shared_->finished_destination;
+    status.finished_install = shared_->finished_install;
     status.waiting_for_close = shared_->waiting_for_close;
     return status;
 }

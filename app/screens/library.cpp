@@ -69,7 +69,7 @@ constexpr float kMargin = 96.0f;
 // row ends at the bottom with no empty row under it.
 const Rect kGrid{kMargin, 230.0f, 1728.0f, 732.0f};
 const Rect kPageCover{kMargin, 150.0f, 300.0f, 300.0f};
-const Rect kPanel{1236.0f, 490.0f, 588.0f, 400.0f};
+const Rect kPanel{1236.0f, 410.0f, 588.0f, 480.0f};
 constexpr float kCoverRadius = 14.0f;
 constexpr float kLoadingMin = 0.8f;   // the loading screen never flashes shorter
 constexpr float kLoadingSaved = 8.0f; // with a saved library, the NAS check waits this long
@@ -613,7 +613,7 @@ class Library final : public app::Concept
     }
 
   private:
-    static constexpr int kActions = 2;
+    static constexpr int kActions = 3;
 
     // PC preview only: a queue to show in the panel, copying at a wandering speed.
     QueueStatus demo_queue() const
@@ -1196,6 +1196,7 @@ class Library final : public app::Concept
     {
         none,
         enqueue,     // add to the copy queue
+        install,     // install a .pkg with the PS5 installer
         destination, // choose where copies go
         pause,       // pause the queue
         resume,      // resume the queue
@@ -1310,9 +1311,12 @@ class Library final : public app::Concept
         }
         if (game.on_ps5)
         {
+            const SmpGame *smp = ps5_game(game);
+            const bool can_delete = smp == nullptr || smp->supports_uninstall;
             const bool other = removal_.busy();
-            out[0] = {other ? "Another game is being deleted" : "Delete from PS5", Command::remove,
-                      !other, false};
+            out[0] = {can_delete ? (other ? "Another game is being deleted" : "Delete from PS5")
+                                 : "Managed by PS4Mount",
+                      can_delete ? Command::remove : Command::none, can_delete && !other, false};
             return 1;
         }
         if (!game.from_nas)
@@ -1324,15 +1328,24 @@ class Library final : public app::Concept
         if (queue_.finished_entry == game.source.entry ||
             queue_.waiting(game.source.entry) != nullptr)
         {
-            out[0] = {is_package(game) ? "Sent to PS5" : "Copied", Command::none, false, false};
+            out[0] = {queue_.finished_install ? "Sent to PS5" : "Copied", Command::none, false, false};
             return 1;
         }
-        const CopyCheck check = copy_check(game);
+    const CopyCheck check = copy_check(game);
         // The first game starts copying at once; later ones wait their turn.
         const bool package = is_package(game);
-        const char *label = !queue_.entries.empty() ? "Add to queue"
-                            : package               ? "Install on PS5"
-                                                    : "Download to PS5";
+        if (package)
+        {
+            const CopyCheck copy = copy_check(game, false);
+            const bool install_ready =
+                check == CopyCheck::fits || check == CopyCheck::space_unknown;
+            const bool copy_ready = copy == CopyCheck::fits || copy == CopyCheck::space_unknown;
+            out[0] = {"Install on PS5", Command::install, install_ready, install_ready};
+            out[1] = {"Download to PS5", Command::enqueue, copy_ready, false};
+            out[2] = {destination_label(), Command::destination, true, false};
+            return 3;
+        }
+        const char *label = !queue_.entries.empty() ? "Add to queue" : "Download to PS5";
         switch (check)
         {
         case CopyCheck::too_big:
@@ -1356,8 +1369,6 @@ class Library final : public app::Concept
         }
         const bool blocked = check != CopyCheck::fits && check != CopyCheck::space_unknown;
         out[0] = {label, Command::enqueue, !blocked, !blocked};
-        if (package)
-            return 1; // the PS5 installs it to its internal storage
         out[1] = {destination_label(), Command::destination, true, false};
         return 2;
     }
@@ -1389,11 +1400,14 @@ class Library final : public app::Concept
             break;
         }
         case Command::enqueue:
+        case Command::install:
+        {
+            const bool install_package = command == Command::install;
             ok = transfers_.enqueue(connection_.connection(), game.source, game.title,
-                                    target_of(game), &why,
+                                    target_of(game, install_package), &why,
                                     // Unknown counts as there: a part install of it is
                                     // then never uninstalled by title ID.
-                                    game.on_ps5 || !space_.games_known);
+                                    game.on_ps5 || !space_.games_known, install_package);
             if (ok)
             {
                 // Back to the library, with the queue open on the right to
@@ -1406,6 +1420,7 @@ class Library final : public app::Concept
                 return;
             }
             break;
+        }
         case Command::pause:
             ok = transfers_.pause();
             if (!ok)
@@ -1572,10 +1587,15 @@ class Library final : public app::Concept
         }
         places_.set_options(std::move(options));
         places_.set_index(current);
-        // Anchored on the "Destination" button.
+        // Package pages have a third action: their destination button is last.
+        const int destination_action =
+            page_game_ >= 0 && page_game_ < static_cast<int>(games_.size()) &&
+                    is_package(games_[static_cast<std::size_t>(page_game_)])
+                ? 2
+                : 1;
         const float x = kPanel.x + 40.0f;
-        places_.set_bounds({x, kPanel.y + 206.0f + 92.0f, kPanel.w - 80.0f,
-                            places_.preferred_height()});
+        places_.set_bounds({x, kPanel.y + 206.0f + static_cast<float>(destination_action) * 92.0f,
+                            kPanel.w - 80.0f, places_.preferred_height()});
         places_shown_ = places_signature();
     }
 
@@ -1619,11 +1639,11 @@ class Library final : public app::Concept
         };
         return is_package(game) && (ends(" (update)") || ends(" (add-on)"));
     }
-    // Where this game would go: the chosen destination, or internal storage
-    // for a package.
-    std::string target_of(const Game &game) const
+    // Where this game would go: the chosen destination, except an installed
+    // package which goes through the PS5 installer on internal storage.
+    std::string target_of(const Game &game, bool install_package = true) const
     {
-        return is_package(game) ? std::string(kInternalGames) : destination_;
+        return is_package(game) && install_package ? std::string(kInternalGames) : destination_;
     }
 
     enum class CopyCheck
@@ -1637,11 +1657,11 @@ class Library final : public app::Concept
         checking,      // NASBridge is still checking it can write there
     };
 
-    CopyCheck copy_check(const Game &game) const
+    CopyCheck copy_check(const Game &game, bool install_package = true) const
     {
         if (!space_.asked)
             return CopyCheck::space_unknown;
-        const std::string target = target_of(game);
+        const std::string target = target_of(game, install_package);
         std::uint64_t free = 0;
         if (const Destination *place = destination(target))
         {
@@ -2147,11 +2167,11 @@ class Library final : public app::Concept
         }
         else if (game.from_nas && queue_.finished_entry == game.source.entry)
         {
-            label = is_package(game) ? "Sent to" : "Copied to";
+            label = queue_.finished_install ? "Sent to" : "Copied to";
             heading = destination_name(queue_.finished_destination);
-            text = is_package(game) ? "The PS5 is finishing the install: the game shows on the home "
-                                      "screen when it's done"
-                                    : "ShadowMountPlus is adding the game to the home screen";
+            text = queue_.finished_install
+                       ? "The PS5 is finishing the install: the game shows on the home screen when it's done"
+                       : "Install it from this package or use a payload to mount it";
             progress = 1.0f;
         }
         else
