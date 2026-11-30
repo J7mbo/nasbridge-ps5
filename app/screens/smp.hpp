@@ -24,11 +24,12 @@ struct SmpGame
     std::string title_id;
     std::string title_name;
     std::string path;        // the folder, the image, or (installed PKGs) app.pkg
-    std::string source_type; // "folder", "image" or "pkg"
+    std::string source_type; // "folder", "image", "pkg", "installed", or "ps4mount"
     bool installed = false;  // registered on the home screen
     bool mounted = false;    // running (deleting is refused then)
     bool can_uninstall = false;
     bool can_manage_source = false; // its files can be deleted through the API
+    bool supports_uninstall = true; // false for a different mounter's API
 };
 
 // One storage job (ShadowMountPlus runs one at a time: copy, move, delete).
@@ -49,7 +50,8 @@ struct SmpJob
 int smp_port();
 void set_smp_port(int port);
 
-// Every game it knows (include_size false: no folder walks).
+// Every game ShadowMountPlus or Kraken Mount knows (include_size false: no folder walks).
+// Kraken Mount serves this API on the same loopback port when it is active.
 bool smp_games(std::vector<SmpGame> *games, std::string *why);
 // Asks for an immediate full rescan. reset_attempts clears its retry counters,
 // so a title it gave up on is tried again. *deferred, when given, is why the
@@ -75,6 +77,8 @@ std::string smp_reason_hint(const std::string &reason);
 
 // For tests.
 bool smp_games_from_json(const std::string &json, std::vector<SmpGame> *games);
-bool smp_job_from_json(const std::string &json, SmpJob *job);
+// PS4Mount's panel API on port 8770. Only titles registered on the PS5 count.
+bool ps4mount_games(std::vector<SmpGame> *games, std::string *why);
+bool ps4mount_games_from_json(const std::string &json, std::vector<SmpGame> *games);
 
 } // namespace hui::concepts

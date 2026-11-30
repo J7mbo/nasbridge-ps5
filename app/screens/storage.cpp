@@ -761,12 +761,19 @@ void *watch(void *argument)
         }
         read_partition_types(&space, &partitions);
         merge_destinations(&space);
-        // The games ShadowMountPlus knows. Kept from the last round when it
-        // doesn't answer this time, so "On PS5" doesn't flicker.
+        // ShadowMountPlus and Kraken Mount share the same loopback API.
+        // PS4Mount has a small separate read-only panel API.
         {
             std::string why;
             std::vector<SmpGame> games;
-            if (smp_games(&games, &why))
+            const bool have_smp = smp_games(&games, &why);
+            std::vector<SmpGame> ps4;
+            const bool have_ps4mount = ps4mount_games(&ps4, &why);
+            for (SmpGame &game : ps4)
+                if (std::none_of(games.begin(), games.end(), [&](const SmpGame &present)
+                                 { return present.title_id == game.title_id; }))
+                    games.push_back(std::move(game));
+            if (have_smp || have_ps4mount)
             {
                 space.games_known = true;
                 space.games = std::move(games);
