@@ -3339,7 +3339,7 @@ bool Transfers::pause()
     return true;
 }
 
-bool Transfers::resume(const Connection &connection, std::string *why)
+bool Transfers::resume(const Connection &connection, std::string *why, int index)
 {
     std::lock_guard<std::mutex> hold(shared_->lock);
     if (shared_->worker)
@@ -3351,6 +3351,22 @@ bool Transfers::resume(const Connection &connection, std::string *why)
     {
         *why = "The queue is empty";
         return false;
+    }
+    if (index < 0 || index >= static_cast<int>(shared_->queue.size()))
+    {
+        *why = "That game isn't in the queue";
+        return false;
+    }
+    // The queue only copies one game at a time; picking another entry moves
+    // its paused turn to the front and pushes the old front game back.
+    if (index > 0 && shared_->state != QueueState::running)
+    {
+        std::rotate(shared_->queue.begin(),
+                    shared_->queue.begin() + static_cast<std::ptrdiff_t>(index),
+                    shared_->queue.end());
+        shared_->state = QueueState::paused;
+        shared_->message.clear();
+        shared_->save();
     }
     for (const Item &queued : shared_->queue)
         if (queued.plan.nas != nas_identity(connection))

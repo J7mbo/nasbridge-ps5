@@ -327,7 +327,7 @@ void QueuePanel::handle(const InputFrame &input, app::Feedback &feedback,
         {
             refuse(feedback, "Nothing is queued");
         }
-        else if (transfers_.resume(connection, &why))
+        else if (transfers_.resume(connection, &why, focus_))
         {
             feedback.play(audio::Cue::select);
         }

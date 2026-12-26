@@ -560,6 +560,42 @@ int main(int argc, char **argv)
             set_control("{}");
         }
 
+        // 5b. Resuming a chosen game: another entry moves to the front.
+        {
+            set_control("{\"throttle\": 6000000}");
+            Transfers transfers;
+            transfers.set_space_check(space);
+            transfers.enqueue(connection, folder_game("Game One", "Game One/sce_sys", one_size),
+                              "Game One", dest, &why);
+            transfers.enqueue(connection, image_game(img_size), "Img", dest, &why);
+            wait_for(transfers, [](const QueueStatus &s)
+                     { return !s.entries.empty() && s.entries[0].done > (4u << 20); });
+            transfers.pause();
+            wait_for(transfers, stopped);
+            check(order(transfers.queue()) == "Game One;Img.exfat;" &&
+                      transfers.queue().state == QueueState::paused,
+                  "paused with two games queued", order(transfers.queue()));
+            const std::uint64_t paused_at = transfers.queue().entries[0].done;
+            check(transfers.resume(connection, &why, 1), "resumes the game picked in the queue", why);
+            const QueueStatus q = transfers.queue();
+            check(q.running() && order(q) == "Img.exfat;Game One;", "the picked game jumps the queue",
+                  order(q));
+            wait_for(transfers, [](const QueueStatus &s)
+                     { return s.entries.size() == 2 && s.entries.front().done > 0; });
+            const QueueStatus progress = transfers.queue();
+            check(progress.entries.size() == 2 && progress.entries[1].done == paused_at,
+                  "only the picked game moves; the paused one holds its progress");
+            wait_for(transfers, stopped);
+            check(transfers.queue().state == QueueState::idle &&
+                      same(one + "/data/big.bin", dest + "/Game One/data/big.bin") &&
+                      same(nas + "/games/Img.exfat", dest + "/Img.exfat"),
+                  "both finish copying, the picked game first");
+            set_control("{}");
+            notes();
+            clean("Game One");
+            clean("Img.exfat");
+        }
+
         // 6. Removing: a waiting game, and a paused one with files on the drive.
         {
             set_control("{\"throttle\": 6000000}");
