@@ -77,17 +77,52 @@ constexpr std::uint64_t kSyncBytes = 64ull * 1024ull * 1024ull;
 
 std::string g_root; // set_transfer_root (tests); empty: data_root()
 
-// Which pieces of the big file being copied are in: one file at a time.
-std::string part_record()
+// Which pieces of the big file being copied are in: one record per game,
+// so a copy for another game never overwrites this one's progress. The
+// record's name comes from its entry (percent-encoded, with a hash tail so
+// long entries still make a file name), and the entry is checked again
+// when the record is read.
+std::string part_record(const std::string &entry)
+{
+    static const char *hex = "0123456789ABCDEF";
+    std::string name = "part-";
+    std::uint64_t hash = 1469598103934665603ull; // FNV-1a of the whole entry
+    for (const char letter : entry)
+    {
+        hash = (hash ^ static_cast<unsigned char>(letter)) * 1099511628211ull;
+        if (name.size() >= 180)
+            continue; // the hash tail still tells long entries apart
+        const bool safe = (letter >= 'a' && letter <= 'z') ||
+                          (letter >= 'A' && letter <= 'Z') ||
+                          (letter >= '0' && letter <= '9') || letter == '-' ||
+                          letter == '.' || letter == '_';
+        if (safe)
+            name += letter;
+        else
+        {
+            const unsigned char byte = static_cast<unsigned char>(letter);
+            name += '%';
+            name += hex[byte >> 4];
+            name += hex[byte & 0xF];
+        }
+    }
+    char tail[32];
+    std::snprintf(tail, sizeof tail, "-%016llx.txt",
+                  static_cast<unsigned long long>(hash));
+    return (g_root.empty() ? data_root() : g_root) + "/" + name + tail;
+}
+
+// The record as NASBridge Library wrote it before records were per game.
+std::string legacy_part_record()
 {
     return (g_root.empty() ? data_root() : g_root) + "/part.txt";
 }
 
-bool load_part(const std::string &entry, const std::string &path, std::uint64_t size,
-               std::vector<char> *done)
+bool read_part(const std::string &file, const std::string &entry, const std::string &path,
+               std::uint64_t size, std::vector<char> *done)
 {
     std::string text;
-    if (!save::read_file(part_record(), &text, 1u << 20))
+    if (!save::read_file(file, &text, 1u << 20))
         return false;
     const std::string head = "nasbridge-part 1\n" + entry + "\t" + path + "\t" +
                              std::to_string(size) + "\t";
@@ -101,22 +136,33 @@ bool load_part(const std::string &entry, const std::string &path, std::uint64_t 
     return true;
 }
 
+bool load_part(const std::string &entry, const std::string &path, std::uint64_t size,
+               std::vector<char> *done)
+{
+    if (read_part(part_record(entry), entry, path, size, done))
+        return true;
+    return read_part(legacy_part_record(), entry, path, size, done); // an older run
+}
+
 void save_part(const std::string &entry, const std::string &path, std::uint64_t size,
                const std::vector<char> &done)
 {
     std::string bits;
     for (const char piece : done)
         bits += piece ? '1' : '0';
-    save::write_atomic(part_record(), "nasbridge-part 1\n" + entry + "\t" + path + "\t" +
-                                          std::to_string(size) + "\t" + bits + "\n");
+    save::write_atomic(part_record(entry), "nasbridge-part 1\n" + entry + "\t" + path + "\t" +
+                                                std::to_string(size) + "\t" + bits + "\n");
 }
 
 void forget_part(const std::string &entry)
 {
+    ::unlink(part_record(entry).c_str());
+    // A record as an older NASBridge Library wrote it: this entry's, or
+    // nobody's.
     std::string text;
-    if (save::read_file(part_record(), &text, 1u << 20) &&
+    if (save::read_file(legacy_part_record(), &text, 1u << 20) &&
         text.compare(0, 17 + entry.size() + 1, "nasbridge-part 1\n" + entry + "\t") == 0)
-        ::unlink(part_record().c_str());
+        ::unlink(legacy_part_record().c_str());
 }
 
 std::uint64_t now_ms()
@@ -1614,6 +1660,17 @@ class Copier
         std::condition_variable write_cv;
         std::deque<Write> writes;
         bool readers_done = false;
+        // Stops the pipeline: halt is set while holding write_lock, so a
+        // reader waiting for queue space (or the writer waiting for a buffer)
+        // cannot miss the wake-up.
+        void stop()
+        {
+            {
+                std::lock_guard<std::mutex> hold(write_lock);
+                halt.store(true);
+            }
+            write_cv.notify_all();
+        }
         int fd = -1;
         std::uint64_t size = 0;
         std::string remote;
@@ -1671,8 +1728,7 @@ class Copier
                 {
                     std::lock_guard<std::mutex> hold(pieces.lock);
                     pieces.error = errno_text("Couldn't write to the drive", errno);
-                    pieces.halt.store(true);
-                    pieces.write_cv.notify_all();
+                    pieces.stop();
                     return;
                 }
                 pieces.seq_pos = write.offset;
@@ -1713,17 +1769,20 @@ class Copier
             {
                 std::lock_guard<std::mutex> hold(pieces.lock);
                 pieces.error = errno_text("Couldn't write to the drive", write_error);
-                pieces.halt.store(true);
-                pieces.write_cv.notify_all();
+                pieces.stop();
                 return;
             }
             if (write.last)
             {
                 {
+                    // The piece's bytes move from flowing to finished here, as
+                    // one step under this lock: a progress sample between the
+                    // two would count them twice, or not at all.
                     std::lock_guard<std::mutex> hold(pieces.lock);
                     pieces.done[write.piece] = 1;
                     pieces.claimed[write.piece] = 0;
                     pieces.finished += write.piece_length;
+                    pieces.flowing.fetch_sub(write.piece_length);
                 }
                 std::uint64_t prev = pieces.last_record_ms.load();
                 if (now - prev >= 3000 && pieces.last_record_ms.compare_exchange_strong(prev, now))
@@ -1873,7 +1932,7 @@ class Copier
                         // The very first answers: this NAS sends whole files only.
                         std::lock_guard<std::mutex> hold(pieces.lock);
                         pieces.no_ranges = true;
-                        pieces.halt.store(true);
+                        pieces.stop();
                     }
                     odd = true; // retried below, like a dropped connection
                     return false;
@@ -1881,14 +1940,18 @@ class Copier
                 [&] { return stopping() || pieces.halt.load(); });
             if (!write_failed && !buffer.empty() && !flush_piece())
                 write_failed = true;
-            pieces.flowing.fetch_sub(received);
+            // A piece that finished queueing moves its bytes from flowing to
+            // finished in the writer; an unfinished one brings its bytes back
+            // here, as the piece will be fetched again.
+            if (write_failed || written != length)
+                pieces.flowing.fetch_sub(received);
             if (write_failed)
             {
                 std::lock_guard<std::mutex> hold(pieces.lock);
                 pieces.claimed[piece] = 0;
                 if (pieces.error.empty())
                     pieces.error = errno_text("Couldn't write to the drive", write_error);
-                pieces.halt.store(true);
+                pieces.stop();
                 return;
             }
             if (written == length)
@@ -1926,7 +1989,7 @@ class Copier
                                   reply.status);
                     pieces.error = text;
                 }
-                pieces.halt.store(true);
+                pieces.stop();
                 return;
             }
             if (rep)
@@ -1971,10 +2034,13 @@ class Copier
 
     void measure_pieces(Pieces &pieces, std::size_t length)
     {
-        std::uint64_t finished;
+        std::uint64_t finished, flowing;
         {
+            // finished and flowing hand a finished piece's bytes between
+            // them under this lock: together they count each byte once.
             std::lock_guard<std::mutex> hold(pieces.lock);
             finished = pieces.finished;
+            flowing = pieces.flowing.load();
         }
         // A per-connection line for the queue panel, rebuilt a few times a
         // second: "1:t206 420M  2:r503 12M  3:t206 410M  4:.0 0M".
@@ -2013,7 +2079,7 @@ class Copier
             shared_->connections = pieces.active.load();
         }
         std::lock_guard<std::mutex> hold(measure_lock_);
-        measure(pieces.before + finished + pieces.flowing.load(), length);
+        measure(pieces.before + finished + flowing, length);
     }
 
     Result copy_pieces(const std::string &remote, const std::string &local, std::uint64_t size,
@@ -3357,8 +3423,16 @@ bool Transfers::resume(const Connection &connection, std::string *why, int index
         *why = "That game isn't in the queue";
         return false;
     }
+    for (const Item &queued : shared_->queue)
+        if (queued.plan.nas != nas_identity(connection))
+        {
+            *why = queued.plan.title + " came from another NAS connection (" + queued.plan.nas +
+                   ")";
+            return false;
+        }
     // The queue only copies one game at a time; picking another entry moves
-    // its paused turn to the front and pushes the old front game back.
+    // its paused turn to the front and pushes the old front game back. The
+    // connection has been checked first: a refused request changes nothing.
     if (index > 0 && shared_->state != QueueState::running)
     {
         std::rotate(shared_->queue.begin(),
@@ -3368,13 +3442,6 @@ bool Transfers::resume(const Connection &connection, std::string *why, int index
         shared_->message.clear();
         shared_->save();
     }
-    for (const Item &queued : shared_->queue)
-        if (queued.plan.nas != nas_identity(connection))
-        {
-            *why = queued.plan.title + " came from another NAS connection (" + queued.plan.nas +
-                   ")";
-            return false;
-        }
     shared_->connection = connection;
     if (!start_worker(shared_))
     {
