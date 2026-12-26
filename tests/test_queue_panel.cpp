@@ -210,6 +210,8 @@ int main(int argc, char **argv)
     const QueueStatus promoted = transfers.queue();
     check(promoted.running() && order(promoted) == "C;A;B;" && promoted.entries[0].entry == "C",
           "Square resumes the game the cursor is on", order(promoted));
+    rig.send(nav(Direction::up)); // the cursor follows the promoted game to the top
+    check(cued(feedback, audio::Cue::error), "nothing above the promoted game to move to");
     rig.send(press(Action::west));
     rig.idle(600);
 

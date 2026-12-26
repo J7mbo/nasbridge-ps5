@@ -85,6 +85,7 @@ class QueuePanel
     bool open_ = false;
     int focus_ = 0;
     bool lifted_ = false;
+    bool promoted_ = false; // the last Resume moved another game to the front
     tween::Spring shown_;
     tween::Spring ring_; // the highlight's row
     tween::Spring lift_; // 0..1: how lifted the focused row is

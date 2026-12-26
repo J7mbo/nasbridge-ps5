@@ -329,6 +329,11 @@ void QueuePanel::handle(const InputFrame &input, app::Feedback &feedback,
         }
         else if (transfers_.resume(connection, &why, focus_))
         {
+            // A promoted game lands at the front and starts copying: the
+            // cursor follows it there, and nothing stays lifted.
+            promoted_ = focus_ != 0;
+            focus_ = 0;
+            lifted_ = false;
             feedback.play(audio::Cue::select);
         }
         else
@@ -336,6 +341,11 @@ void QueuePanel::handle(const InputFrame &input, app::Feedback &feedback,
             refuse(feedback, why);
         }
         queue_ = transfers_.queue();
+        if (promoted_)
+        {
+            reveal();
+            promoted_ = false;
+        }
         return;
     }
     if (input.is_pressed(Action::north))
