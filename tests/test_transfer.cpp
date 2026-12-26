@@ -23,6 +23,7 @@
 #include <signal.h>
 #include <string>
 #include <sys/stat.h>
+#include <glob.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -108,6 +109,16 @@ bool there(const std::string &path)
     return ::stat(path.c_str(), &st) == 0;
 }
 
+// Any piece record left in the app folder (records are one per game).
+bool any_record()
+{
+    glob_t found{};
+    ::glob((g_work + "/app/part-*").c_str(), 0, nullptr, &found);
+    const bool any = found.gl_pathc > 0;
+    ::globfree(&found);
+    return any;
+}
+
 std::string read_text(const std::string &path)
 {
     std::ifstream in(path);
@@ -187,6 +198,17 @@ NasGame image_game(std::uint64_t size)
     game.entry = "Img.exfat";
     game.image = true;
     game.image_path = "Img.exfat";
+    game.title_id = "PPSA03333";
+    game.size = size;
+    return game;
+}
+
+NasGame named_image_game(const std::string &name, std::uint64_t size)
+{
+    NasGame game;
+    game.entry = name;
+    game.image = true;
+    game.image_path = name;
     game.title_id = "PPSA03333";
     game.size = size;
     return game;
@@ -517,7 +539,9 @@ int main(int argc, char **argv)
                   "the queue comes back paused, with its progress", order(q) + " " + name(q.state));
             Connection other = connection;
             other.host = "127.0.0.2";
-            check(!transfers.resume(other, &why), "won't resume from another NAS", why);
+            check(!transfers.resume(other, &why) &&
+                      order(transfers.queue()) == "Game One;Img.exfat;",
+                  "won't resume from another NAS, and changes nothing", why);
             set_control("{}");
             check(transfers.resume(connection, &why), "resumes after a restart", why);
             wait_for(transfers, stopped);
@@ -558,6 +582,84 @@ int main(int argc, char **argv)
             notes();
             clean("Game One");
             set_control("{}");
+        }
+
+        // 5b. Resuming a chosen game: another entry moves to the front.
+        {
+            set_control("{\"throttle\": 6000000}");
+            Transfers transfers;
+            transfers.set_space_check(space);
+            transfers.enqueue(connection, folder_game("Game One", "Game One/sce_sys", one_size),
+                              "Game One", dest, &why);
+            transfers.enqueue(connection, image_game(img_size), "Img", dest, &why);
+            wait_for(transfers, [](const QueueStatus &s)
+                     { return !s.entries.empty() && s.entries[0].done > (4u << 20); });
+            transfers.pause();
+            wait_for(transfers, stopped);
+            check(order(transfers.queue()) == "Game One;Img.exfat;" &&
+                      transfers.queue().state == QueueState::paused,
+                  "paused with two games queued", order(transfers.queue()));
+            const std::uint64_t paused_at = transfers.queue().entries[0].done;
+            check(transfers.resume(connection, &why, 1), "resumes the game picked in the queue", why);
+            const QueueStatus q = transfers.queue();
+            check(q.running() && order(q) == "Img.exfat;Game One;", "the picked game jumps the queue",
+                  order(q));
+            wait_for(transfers, [](const QueueStatus &s)
+                     { return s.entries.size() == 2 && s.entries.front().done > 0; });
+            const QueueStatus progress = transfers.queue();
+            check(progress.entries.size() == 2 && progress.entries[1].done == paused_at,
+                  "only the picked game moves; the paused one holds its progress");
+            wait_for(transfers, stopped);
+            check(transfers.queue().state == QueueState::idle &&
+                      same(one + "/data/big.bin", dest + "/Game One/data/big.bin") &&
+                      same(nas + "/games/Img.exfat", dest + "/Img.exfat"),
+                  "both finish copying, the picked game first");
+            set_control("{}");
+            notes();
+            clean("Game One");
+            clean("Img.exfat");
+        }
+
+        // 5c. Another game's copy leaves a paused game's piece record alone:
+        // its big file carries on from its recorded pieces, not from zero.
+        {
+            const std::uint64_t big_size = 68u << 20; // over the pieces threshold
+            write_file(nas + "/games/A.exfat", big_size, 41);
+            write_file(nas + "/games/B.exfat", big_size, 42);
+            const std::string ranges_log = g_control + ".ranges.log";
+            set_copy_streams(1); // piece order is predictable: 0, 1, 2...
+            set_control("{\"throttle\": 20000000}");
+            Transfers transfers;
+            transfers.set_space_check(space);
+            transfers.enqueue(connection, named_image_game("A.exfat", big_size), "A", dest, &why);
+            wait_for(transfers, [](const QueueStatus &s)
+                     { return !s.entries.empty() && s.entries[0].done > (36u << 20); });
+            transfers.pause();
+            wait_for(transfers, stopped);
+            std::remove(ranges_log.c_str()); // fresh log: what follows is the resume
+            transfers.enqueue(connection, named_image_game("B.exfat", big_size), "B", dest, &why);
+            check(transfers.resume(connection, &why, 1), "the other game takes its turn",
+                  why);
+            wait_for(transfers, stopped, 240);
+            check(transfers.queue().state == QueueState::idle &&
+                      same(nas + "/games/A.exfat", dest + "/A.exfat") &&
+                      same(nas + "/games/B.exfat", dest + "/B.exfat"),
+                  "both big files arrive identical", transfers.queue().message);
+            // A's requests after the pause must skip its completed pieces: no
+            // request for A starting at 0 means the record survived B's copy.
+            std::ifstream log(ranges_log);
+            bool from_zero = false;
+            std::string line;
+            while (std::getline(log, line))
+                if (line.find("GET /games/A.exfat ") == 0 && line.find(" 0-") != std::string::npos)
+                    from_zero = true;
+            check(!from_zero, "the paused game carries on from its pieces, not from zero", line);
+            std::remove((nas + "/games/A.exfat").c_str());
+            std::remove((nas + "/games/B.exfat").c_str());
+            clean("A.exfat");
+            clean("B.exfat");
+            notes();
+            set_copy_streams(4); // back to the rest of the suite's default
         }
 
         // 6. Removing: a waiting game, and a paused one with files on the drive.
@@ -1024,11 +1126,24 @@ int main(int argc, char **argv)
             const auto started = std::chrono::steady_clock::now();
             transfers.enqueue(connection, image, "Big", dest, &why);
             int most = 0; // connections seen bringing data in at once
-            wait_for(transfers, [&most](const QueueStatus &q)
+            std::uint64_t peak = 0; // the most progress ever shown
+            bool dipped = false; // progress went backwards by more than a rounding
+            wait_for(transfers, [&most, &peak, &dipped](const QueueStatus &q)
                      {
                          most = std::max(most, q.connections);
+                         if (!q.entries.empty())
+                         {
+                             const std::uint64_t done = q.entries[0].done;
+                             if (done > peak)
+                                 peak = done;
+                             else if (peak - done > (4u << 20))
+                                 dipped = true;
+                         }
                          return stopped(q);
                      }, 120);
+            check(!dipped && peak <= image.size,
+                  "a copy's progress never runs backwards, nor past the game",
+                  std::to_string(peak) + " of " + std::to_string(image.size) + " bytes");
             check(most == 4, "four connections bring data in at once", std::to_string(most));
             const double seconds =
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
@@ -1038,7 +1153,7 @@ int main(int argc, char **argv)
             std::snprintf(speed, sizeof(speed), "%.1f s, %.0f MB/s", seconds, 100.0 * 1.048576 / seconds);
             // One connection at 10 MB/s would take over 10 s.
             check(seconds < 6.0, "several connections beat one connection's limit", speed);
-            check(!there(dest + "/.nasbridge-incoming") && !there(g_work + "/app/part.txt"),
+            check(!there(dest + "/.nasbridge-incoming") && !any_record(),
                   "no pieces or records left behind");
             clean("Big.exfat");
             notes();
@@ -1108,16 +1223,27 @@ int main(int argc, char **argv)
                 wait_for(first, stopped);
             }
             check(there(dest + "/.nasbridge-incoming/Big.exfat.nbpart") &&
-                      !there(dest + "/.nasbridge-incoming/Big.exfat") && there(g_work + "/app/part.txt"),
-                  "while paused, the file is still a part file, with its record");
-            std::string record;
+                      !there(dest + "/.nasbridge-incoming/Big.exfat"),
+                  "while paused, the file is still a part file");
+            std::string record; // this game's record, by its entry
             {
-                std::ifstream in(g_work + "/app/part.txt");
-                std::getline(in, record);
-                std::getline(in, record);
+                glob_t found{};
+                ::glob((g_work + "/app/part-*").c_str(), 0, nullptr, &found);
+                for (std::size_t i = 0; record.empty() && i < found.gl_pathc; ++i)
+                {
+                    std::ifstream in(found.gl_pathv[i]);
+                    std::string line;
+                    if (std::getline(in, line) && std::getline(in, line) &&
+                        line.compare(0, 10, "Big.exfat\t") == 0)
+                        record = line;
+                }
+                ::globfree(&found);
             }
-            const std::size_t in_already = static_cast<std::size_t>(
-                std::count(record.begin(), record.end(), '1'));
+            const std::size_t in_already = record.empty()
+                ? 0
+                : static_cast<std::size_t>(
+                      std::count(record.begin() + static_cast<std::ptrdiff_t>(record.rfind('\t')) + 1,
+                                 record.end(), '1'));
             check(in_already >= 1, "the record holds the pieces already in", record.substr(record.rfind('\t') + 1));
             set_control("{}");
             Transfers again;
@@ -1247,7 +1373,7 @@ int main(int argc, char **argv)
                 bool pieces_seen = false;
                 for (int i = 0; i < 2400 && old.queue().running(); ++i)
                 {
-                    pieces_seen = pieces_seen || there(g_work + "/app/part.txt");
+                    pieces_seen = pieces_seen || any_record();
                     sleep_ms(50);
                 }
                 const double seconds =
@@ -1279,7 +1405,7 @@ int main(int argc, char **argv)
             wait_for(removing, stopped);
             removing.remove(0, &why);
             wait_for(removing, [](const QueueStatus &q) { return q.discarding.empty(); });
-            check(!there(dest + "/.nasbridge-incoming") && !there(g_work + "/app/part.txt"),
+            check(!there(dest + "/.nasbridge-incoming") && !any_record(),
                   "removing it deletes the part file and its record");
             set_control("{}");
             notes();

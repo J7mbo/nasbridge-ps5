@@ -338,6 +338,8 @@ typedef struct job {
   uint64_t write_ns;  /* time spent writing and flushing */
   uint64_t last_sync; /* now_ms() of the last fsync */
   uint64_t unsynced;
+  const char *path;      /* the file being written, for the USB keepalive */
+  uint64_t last_keepalive; /* now_ms() of the last open/close cycle */
   int active;         /* connections bringing data in now */
   int nas[MAX_STREAMS]; /* their sockets, to cut them off on a stop (-1: none) */
 } job_t;
@@ -346,10 +348,18 @@ typedef struct job {
  * SYNC_BYTES (the PS5 otherwise lets unflushed writes pile up to its
  * dirty-buffer limit, then throttles hard). 0, or errno. Writer thread only. */
 static int put(job_t *j, const char *p, size_t len) {
-  uint64_t t0 = now_ns(), now;
+  uint64_t t0 = now_ns(), now = now_ms();
   uint64_t at = j->start + j->written;
   size_t done = 0;
   int err = 0;
+  /* PS5 exFAT on USB can slow a long copy to a crawl; opening the file again
+   * once a second and closing it restores the speed. */
+  if (j->path && strncmp(j->path, "/mnt/usb", 8) == 0 &&
+      now - j->last_keepalive >= 1000) {
+    int fd = open(j->path, O_RDONLY);
+    if (fd >= 0) close(fd);
+    j->last_keepalive = now;
+  }
   while (done < len) {
     ssize_t n = pwrite(j->fd, p + done, len - done, (off_t)(at + done));
     if (n < 0 && errno == EINTR) continue;
@@ -2208,6 +2218,7 @@ static void run_job(int ctl) {
     send_line(ctl, "ERR file %s", strerror(errno));
     goto out;
   }
+  j.path = path;
   (void)fchmod(j.fd, FILE_MODE); /* open's mode is reduced by the umask */
   if ((err = resume_point(&j)) != 0) {
     send_line(ctl, "ERR file %s", strerror(err));

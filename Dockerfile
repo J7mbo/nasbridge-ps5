@@ -44,13 +44,16 @@ RUN apt-get update \
 # release. Used for the payloads: the installer and the copy and delete
 # helpers. The commit hash is checked so a moved tag can't change the build.
 ARG PS5_SDK_REPO=https://github.com/ps5-payload-dev/sdk.git
-ARG PS5_SDK_TAG=v0.44
-ARG PS5_SDK_COMMIT=f5d40f02770e9b0001dd9e18056eca70b3da8b40
+ARG PS5_SDK_TAG=master
+ARG PS5_SDK_COMMIT=dfcd88c5b30c6afd60a8ee771e46fef23e6a6aa0
 ENV PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk
 
-RUN git clone --depth 1 --branch "$PS5_SDK_TAG" "$PS5_SDK_REPO" /tmp/ps5-sdk \
- && test "$(git -C /tmp/ps5-sdk rev-parse HEAD)" = "$PS5_SDK_COMMIT" \
-      || { echo "PS5 SDK tag $PS5_SDK_TAG is not commit $PS5_SDK_COMMIT" >&2; exit 1; } \
+# The pinned commit is fetched directly, so the build doesn't depend on
+# where the SDK's branches have moved.
+RUN git init /tmp/ps5-sdk \
+ && git -C /tmp/ps5-sdk remote add origin "$PS5_SDK_REPO" \
+ && git -C /tmp/ps5-sdk fetch --depth 1 origin "$PS5_SDK_COMMIT" \
+ && git -C /tmp/ps5-sdk checkout --detach FETCH_HEAD \
  && make -C /tmp/ps5-sdk -s DESTDIR="$PS5_PAYLOAD_SDK" install \
  && rm -rf /tmp/ps5-sdk
 

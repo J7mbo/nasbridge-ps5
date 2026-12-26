@@ -214,7 +214,9 @@ class Transfers
     bool enqueue(const Connection &connection, const NasGame &game, const std::string &title,
                  const std::string &destination, std::string *why);
     bool pause();
-    bool resume(const Connection &connection, std::string *why);
+    // Resume the front game, or promote the game at `index` to the front
+    // first (its paused turn moves back in the queue).
+    bool resume(const Connection &connection, std::string *why, int index = 0);
     // Moves the game at `index` one place (delta -1 up, +1 down). The game
     // being copied stays put while the queue runs.
     bool move(int index, int delta, std::string *why);

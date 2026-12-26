@@ -150,6 +150,10 @@ class Nas(BaseHTTPRequestHandler):
         size = os.path.getsize(full)
         start = 0
         rng = self.headers.get("Range")
+        if rng:  # one line per ranged GET, for tests that check re-fetches
+            start_for_log = int(rng.split("=")[1].split("-")[0])
+            with open(CONTROL + ".ranges.log", "a") as log:
+                log.write("GET %s %d-%d\n" % (path, start_for_log, size - 1))
         stray = False
         if rng:
             with ranged_lock:

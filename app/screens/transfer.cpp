@@ -19,6 +19,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <condition_variable>
+#include <deque>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -75,17 +77,52 @@ constexpr std::uint64_t kSyncBytes = 64ull * 1024ull * 1024ull;
 
 std::string g_root; // set_transfer_root (tests); empty: data_root()
 
-// Which pieces of the big file being copied are in: one file at a time.
-std::string part_record()
+// Which pieces of the big file being copied are in: one record per game,
+// so a copy for another game never overwrites this one's progress. The
+// record's name comes from its entry (percent-encoded, with a hash tail so
+// long entries still make a file name), and the entry is checked again
+// when the record is read.
+std::string part_record(const std::string &entry)
+{
+    static const char *hex = "0123456789ABCDEF";
+    std::string name = "part-";
+    std::uint64_t hash = 1469598103934665603ull; // FNV-1a of the whole entry
+    for (const char letter : entry)
+    {
+        hash = (hash ^ static_cast<unsigned char>(letter)) * 1099511628211ull;
+        if (name.size() >= 180)
+            continue; // the hash tail still tells long entries apart
+        const bool safe = (letter >= 'a' && letter <= 'z') ||
+                          (letter >= 'A' && letter <= 'Z') ||
+                          (letter >= '0' && letter <= '9') || letter == '-' ||
+                          letter == '.' || letter == '_';
+        if (safe)
+            name += letter;
+        else
+        {
+            const unsigned char byte = static_cast<unsigned char>(letter);
+            name += '%';
+            name += hex[byte >> 4];
+            name += hex[byte & 0xF];
+        }
+    }
+    char tail[32];
+    std::snprintf(tail, sizeof tail, "-%016llx.txt",
+                  static_cast<unsigned long long>(hash));
+    return (g_root.empty() ? data_root() : g_root) + "/" + name + tail;
+}
+
+// The record as NASBridge Library wrote it before records were per game.
+std::string legacy_part_record()
 {
     return (g_root.empty() ? data_root() : g_root) + "/part.txt";
 }
 
-bool load_part(const std::string &entry, const std::string &path, std::uint64_t size,
-               std::vector<char> *done)
+bool read_part(const std::string &file, const std::string &entry, const std::string &path,
+               std::uint64_t size, std::vector<char> *done)
 {
     std::string text;
-    if (!save::read_file(part_record(), &text, 1u << 20))
+    if (!save::read_file(file, &text, 1u << 20))
         return false;
     const std::string head = "nasbridge-part 1\n" + entry + "\t" + path + "\t" +
                              std::to_string(size) + "\t";
@@ -99,22 +136,33 @@ bool load_part(const std::string &entry, const std::string &path, std::uint64_t 
     return true;
 }
 
+bool load_part(const std::string &entry, const std::string &path, std::uint64_t size,
+               std::vector<char> *done)
+{
+    if (read_part(part_record(entry), entry, path, size, done))
+        return true;
+    return read_part(legacy_part_record(), entry, path, size, done); // an older run
+}
+
 void save_part(const std::string &entry, const std::string &path, std::uint64_t size,
                const std::vector<char> &done)
 {
     std::string bits;
     for (const char piece : done)
         bits += piece ? '1' : '0';
-    save::write_atomic(part_record(), "nasbridge-part 1\n" + entry + "\t" + path + "\t" +
-                                          std::to_string(size) + "\t" + bits + "\n");
+    save::write_atomic(part_record(entry), "nasbridge-part 1\n" + entry + "\t" + path + "\t" +
+                                                std::to_string(size) + "\t" + bits + "\n");
 }
 
 void forget_part(const std::string &entry)
 {
+    ::unlink(part_record(entry).c_str());
+    // A record as an older NASBridge Library wrote it: this entry's, or
+    // nobody's.
     std::string text;
-    if (save::read_file(part_record(), &text, 1u << 20) &&
+    if (save::read_file(legacy_part_record(), &text, 1u << 20) &&
         text.compare(0, 17 + entry.size() + 1, "nasbridge-part 1\n" + entry + "\t") == 0)
-        ::unlink(part_record().c_str());
+        ::unlink(legacy_part_record().c_str());
 }
 
 std::uint64_t now_ms()
@@ -1597,6 +1645,32 @@ class Copier
         std::atomic<std::uint64_t> unsynced{0};     // bytes written since the last fsync
         std::atomic<std::uint64_t> last_sync_ms{0}; // when it last ran (one connection runs it)
         std::string error;
+        struct Write
+        {
+            std::size_t piece = 0;
+            std::uint64_t offset = 0;
+            std::uint64_t piece_length = 0;
+            bool last = false;
+            std::vector<char> data;
+        };
+        // Network threads never wait for the drive. A bounded queue hands their
+        // buffers to one writer; four 4 MiB buffers are enough to keep the disk
+        // busy without letting a slow drive grow the fixed app heap.
+        std::mutex write_lock;
+        std::condition_variable write_cv;
+        std::deque<Write> writes;
+        bool readers_done = false;
+        // Stops the pipeline: halt is set while holding write_lock, so a
+        // reader waiting for queue space (or the writer waiting for a buffer)
+        // cannot miss the wake-up.
+        void stop()
+        {
+            {
+                std::lock_guard<std::mutex> hold(write_lock);
+                halt.store(true);
+            }
+            write_cv.notify_all();
+        }
         int fd = -1;
         std::uint64_t size = 0;
         std::string remote;
@@ -1616,6 +1690,114 @@ class Copier
         keep_off_cpu(stream->copier->shared_->ui_cpu);
         stream->copier->stream(*stream->pieces);
         return nullptr;
+    }
+
+    static void *writer_main(void *argument)
+    {
+        Stream *stream = static_cast<Stream *>(argument);
+        keep_off_cpu(stream->copier->shared_->ui_cpu);
+        stream->copier->write_pieces(*stream->pieces);
+        return nullptr;
+    }
+
+    void write_pieces(Pieces &pieces)
+    {
+        for (;;)
+        {
+            Pieces::Write write;
+            {
+                std::unique_lock<std::mutex> hold(pieces.write_lock);
+                pieces.write_cv.wait(hold, [&] {
+                    return !pieces.writes.empty() || pieces.readers_done || pieces.halt.load();
+                });
+                if (pieces.writes.empty())
+                {
+                    if (pieces.readers_done || pieces.halt.load())
+                        return;
+                    continue;
+                }
+                write = std::move(pieces.writes.front());
+                pieces.writes.pop_front();
+                pieces.write_cv.notify_all();
+            }
+            const std::uint64_t t0 = now_ns();
+            const bool sequential = pieces.streams == 1;
+            if (sequential && pieces.seq_pos != write.offset)
+            {
+                if (::lseek(pieces.fd, static_cast<off_t>(write.offset), SEEK_SET) < 0)
+                {
+                    std::lock_guard<std::mutex> hold(pieces.lock);
+                    pieces.error = errno_text("Couldn't write to the drive", errno);
+                    pieces.stop();
+                    return;
+                }
+                pieces.seq_pos = write.offset;
+            }
+            std::size_t at = 0;
+            int write_error = 0;
+            while (at < write.data.size())
+            {
+                const ssize_t n = sequential
+                    ? ::write(pieces.fd, write.data.data() + at, write.data.size() - at)
+                    : ::pwrite(pieces.fd, write.data.data() + at, write.data.size() - at,
+                               static_cast<off_t>(write.offset + at));
+                if (n <= 0)
+                {
+                    if (n < 0 && errno == EINTR)
+                        continue;
+                    write_error = n == 0 ? EIO : errno;
+                    break;
+                }
+                at += static_cast<std::size_t>(n);
+                if (sequential)
+                    pieces.seq_pos += static_cast<std::uint64_t>(n);
+            }
+            const std::uint64_t pending =
+                pieces.unsynced.fetch_add(write.data.size()) + write.data.size();
+            const std::uint64_t now = now_ms();
+            std::uint64_t was = pieces.last_sync_ms.load();
+            if (write_error == 0 &&
+                (pending >= kSyncBytes || now - was >= kSyncMs) &&
+                pieces.last_sync_ms.compare_exchange_strong(was, now))
+            {
+                pieces.unsynced.store(0);
+                if (::fsync(pieces.fd) != 0 && errno != EINVAL && errno != ENOTSUP)
+                    write_error = errno;
+            }
+            pieces.write_ns.fetch_add(now_ns() - t0);
+            if (write_error != 0)
+            {
+                std::lock_guard<std::mutex> hold(pieces.lock);
+                pieces.error = errno_text("Couldn't write to the drive", write_error);
+                pieces.stop();
+                return;
+            }
+            if (write.last)
+            {
+                {
+                    // The piece's bytes move from flowing to finished here, as
+                    // one step under this lock: a progress sample between the
+                    // two would count them twice, or not at all.
+                    std::lock_guard<std::mutex> hold(pieces.lock);
+                    pieces.done[write.piece] = 1;
+                    pieces.claimed[write.piece] = 0;
+                    pieces.finished += write.piece_length;
+                    pieces.flowing.fetch_sub(write.piece_length);
+                }
+                std::uint64_t prev = pieces.last_record_ms.load();
+                if (now - prev >= 3000 && pieces.last_record_ms.compare_exchange_strong(prev, now))
+                {
+                    std::lock_guard<std::mutex> saving(pieces.record_lock);
+                    std::vector<char> done;
+                    {
+                        std::lock_guard<std::mutex> hold(pieces.lock);
+                        done = pieces.done;
+                    }
+                    save_part(entry_, pieces.path, pieces.size, done);
+                }
+            }
+            pieces.write_cv.notify_all();
+        }
     }
 
     // One connection: takes pieces that nobody has until none are left.
@@ -1677,70 +1859,24 @@ class Copier
             buffer.clear();
             const auto flush_piece = [&]() -> bool
             {
-                const std::uint64_t t0 = now_ns();
-                // One connection writes the file strictly in order, so it writes
-                // sequentially with write() (seeking only when a refetch rewinds
-                // it) rather than pwrite at an absolute offset. On exFAT, each
-                // pwrite resolves its offset by walking the allocation chain from
-                // the start, turning a big copy into O(n^2) and collapsing write
-                // speed as the file grows; sequential write() advances cluster by
-                // cluster. Several connections must pwrite (scattered offsets).
-                const bool sequential = pieces.streams == 1;
-                const std::uint64_t offset = start + written;
-                if (sequential && pieces.seq_pos != offset)
+                Pieces::Write write;
+                write.piece = piece;
+                write.offset = start + written;
+                write.piece_length = length;
+                write.last = written + buffer.size() == length;
                 {
-                    if (::lseek(pieces.fd, static_cast<off_t>(offset), SEEK_SET) < 0)
-                    {
-                        write_error = errno;
-                        return false;
-                    }
-                    pieces.seq_pos = offset;
+                    std::unique_lock<std::mutex> hold(pieces.write_lock);
+                    pieces.write_cv.wait(hold, [&] {
+                        return pieces.writes.size() < 4 || pieces.halt.load();
+                    });
+                    if (pieces.halt.load())
+                        return pieces.no_ranges; // the whole-file fallback handles its body
+                    write.data.swap(buffer);
+                    pieces.writes.push_back(std::move(write));
+                    written += pieces.writes.back().data.size();
                 }
-                std::size_t at = 0;
-                while (at < buffer.size())
-                {
-                    const ssize_t n =
-                        sequential
-                            ? ::write(pieces.fd, buffer.data() + at, buffer.size() - at)
-                            : ::pwrite(pieces.fd, buffer.data() + at, buffer.size() - at,
-                                       static_cast<off_t>(offset + at));
-                    if (n <= 0)
-                    {
-                        if (n < 0 && errno == EINTR)
-                            continue;
-                        write_error = n == 0 ? EIO : errno;
-                        return false;
-                    }
-                    at += static_cast<std::size_t>(n);
-                    if (sequential)
-                        pieces.seq_pos += static_cast<std::uint64_t>(n);
-                }
-                // Flush to the drive every kSyncMs or kSyncBytes. The PS5
-                // (FreeBSD UFS) lets unflushed writes pile up until it hits its
-                // dirty-buffer limit, then throttles every writer hard: a copy
-                // that starts at 30+ MB/s falls to 2-3 MB/s a few GB in.
-                // Flushing little and often keeps it streaming (ps5upload does
-                // the same, for the same reason).
-                {
-                    const std::uint64_t pending =
-                        pieces.unsynced.fetch_add(buffer.size()) + buffer.size();
-                    const std::uint64_t now = now_ms();
-                    std::uint64_t was = pieces.last_sync_ms.load();
-                    if ((pending >= kSyncBytes || now - was >= kSyncMs) &&
-                        pieces.last_sync_ms.compare_exchange_strong(was, now))
-                    {
-                        pieces.unsynced.store(0);
-                        if (::fsync(pieces.fd) != 0 && errno != EINVAL && errno != ENOTSUP)
-                        {
-                            write_error = errno;
-                            pieces.write_ns.fetch_add(now_ns() - t0);
-                            return false;
-                        }
-                    }
-                }
-                pieces.write_ns.fetch_add(now_ns() - t0);
-                written += buffer.size();
-                buffer.clear();
+                pieces.write_cv.notify_all();
+                buffer.reserve(kPieceBuffer + 64 * 1024);
                 return true;
             };
             std::uint64_t received = 0;
@@ -1796,7 +1932,7 @@ class Copier
                         // The very first answers: this NAS sends whole files only.
                         std::lock_guard<std::mutex> hold(pieces.lock);
                         pieces.no_ranges = true;
-                        pieces.halt.store(true);
+                        pieces.stop();
                     }
                     odd = true; // retried below, like a dropped connection
                     return false;
@@ -1804,44 +1940,24 @@ class Copier
                 [&] { return stopping() || pieces.halt.load(); });
             if (!write_failed && !buffer.empty() && !flush_piece())
                 write_failed = true;
-            pieces.flowing.fetch_sub(received);
+            // A piece that finished queueing moves its bytes from flowing to
+            // finished in the writer; an unfinished one brings its bytes back
+            // here, as the piece will be fetched again.
+            if (write_failed || written != length)
+                pieces.flowing.fetch_sub(received);
             if (write_failed)
             {
                 std::lock_guard<std::mutex> hold(pieces.lock);
                 pieces.claimed[piece] = 0;
                 if (pieces.error.empty())
                     pieces.error = errno_text("Couldn't write to the drive", write_error);
-                pieces.halt.store(true);
+                pieces.stop();
                 return;
             }
             if (written == length)
             {
-                // In: still counted as at work while it moves on to the next.
-                {
-                    std::lock_guard<std::mutex> hold(pieces.lock);
-                    pieces.done[piece] = 1;
-                    pieces.claimed[piece] = 0;
-                    pieces.finished += length;
-                }
-                // Record progress for resume, but not after every piece: the
-                // record is fsync'd each time, and doing that per 32 MB piece
-                // throttles the whole copy more and more as the file grows. A
-                // few seconds' staleness only costs re-fetching a handful of
-                // pieces after a crash. The file's completion removes the
-                // record anyway, and a final save on exit keeps pause accurate.
-                const std::uint64_t now = now_ms();
-                std::uint64_t prev = pieces.last_record_ms.load();
-                if (now - prev >= 3000 &&
-                    pieces.last_record_ms.compare_exchange_strong(prev, now))
-                {
-                    std::lock_guard<std::mutex> writing(pieces.record_lock);
-                    std::vector<char> done;
-                    {
-                        std::lock_guard<std::mutex> hold(pieces.lock);
-                        done = pieces.done;
-                    }
-                    save_part(entry_, pieces.path, pieces.size, done);
-                }
+                // The writer marks the piece done after its last queued buffer
+                // reaches the drive; this connection can fetch another now.
                 failures = 0;
                 continue;
             }
@@ -1873,7 +1989,7 @@ class Copier
                                   reply.status);
                     pieces.error = text;
                 }
-                pieces.halt.store(true);
+                pieces.stop();
                 return;
             }
             if (rep)
@@ -1918,10 +2034,13 @@ class Copier
 
     void measure_pieces(Pieces &pieces, std::size_t length)
     {
-        std::uint64_t finished;
+        std::uint64_t finished, flowing;
         {
+            // finished and flowing hand a finished piece's bytes between
+            // them under this lock: together they count each byte once.
             std::lock_guard<std::mutex> hold(pieces.lock);
             finished = pieces.finished;
+            flowing = pieces.flowing.load();
         }
         // A per-connection line for the queue panel, rebuilt a few times a
         // second: "1:t206 420M  2:r503 12M  3:t206 410M  4:.0 0M".
@@ -1960,7 +2079,7 @@ class Copier
             shared_->connections = pieces.active.load();
         }
         std::lock_guard<std::mutex> hold(measure_lock_);
-        measure(pieces.before + finished + pieces.flowing.load(), length);
+        measure(pieces.before + finished + flowing, length);
     }
 
     Result copy_pieces(const std::string &remote, const std::string &local, std::uint64_t size,
@@ -2076,23 +2195,38 @@ class Copier
         window_start_ = now_ms();
         window_bytes_ = 0;
 
-        // The connections: this thread is one of them.
+        // The connections fill a bounded queue; one dedicated writer empties it.
+        // This thread is one of the readers, as before.
         Stream stream_args{this, &pieces};
-        pthread_t threads[kStreams - 1]; // sized for the most; only pieces.streams-1 are spawned
+        pthread_t writer;
+        pthread_t threads[kStreams - 1];
+        pthread_attr_t attributes;
+        pthread_attr_init(&attributes);
+        pthread_attr_setstacksize(&attributes, 1024 * 1024);
+        if (pthread_create(&writer, &attributes, &Copier::writer_main, &stream_args) != 0)
+        {
+            pthread_attr_destroy(&attributes);
+            *why = "Couldn't start the drive writer";
+            ::close(pieces.fd);
+            return Result::failed;
+        }
         int started = 0;
         for (int i = 0; i < pieces.streams - 1; ++i)
         {
-            pthread_attr_t attributes;
-            pthread_attr_init(&attributes);
-            pthread_attr_setstacksize(&attributes, 1024 * 1024);
             if (pthread_create(&threads[started], &attributes, &Copier::stream_main,
                                &stream_args) == 0)
                 ++started;
-            pthread_attr_destroy(&attributes);
         }
+        pthread_attr_destroy(&attributes);
         stream(pieces);
         for (int i = 0; i < started; ++i)
             pthread_join(threads[i], nullptr);
+        {
+            std::lock_guard<std::mutex> hold(pieces.write_lock);
+            pieces.readers_done = true;
+        }
+        pieces.write_cv.notify_all();
+        pthread_join(writer, nullptr);
         {
             std::lock_guard<std::mutex> hold(shared_->lock);
             shared_->connections = 0;
@@ -3271,7 +3405,7 @@ bool Transfers::pause()
     return true;
 }
 
-bool Transfers::resume(const Connection &connection, std::string *why)
+bool Transfers::resume(const Connection &connection, std::string *why, int index)
 {
     std::lock_guard<std::mutex> hold(shared_->lock);
     if (shared_->worker)
@@ -3284,6 +3418,11 @@ bool Transfers::resume(const Connection &connection, std::string *why)
         *why = "The queue is empty";
         return false;
     }
+    if (index < 0 || index >= static_cast<int>(shared_->queue.size()))
+    {
+        *why = "That game isn't in the queue";
+        return false;
+    }
     for (const Item &queued : shared_->queue)
         if (queued.plan.nas != nas_identity(connection))
         {
@@ -3291,6 +3430,18 @@ bool Transfers::resume(const Connection &connection, std::string *why)
                    ")";
             return false;
         }
+    // The queue only copies one game at a time; picking another entry moves
+    // its paused turn to the front and pushes the old front game back. The
+    // connection has been checked first: a refused request changes nothing.
+    if (index > 0 && shared_->state != QueueState::running)
+    {
+        std::rotate(shared_->queue.begin(),
+                    shared_->queue.begin() + static_cast<std::ptrdiff_t>(index),
+                    shared_->queue.end());
+        shared_->state = QueueState::paused;
+        shared_->message.clear();
+        shared_->save();
+    }
     shared_->connection = connection;
     if (!start_worker(shared_))
     {

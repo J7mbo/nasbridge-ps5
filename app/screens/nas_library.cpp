@@ -524,8 +524,8 @@ struct LibraryLoader::Job
     }
 
     // Finds a game folder's sce_sys, breadth first, up to kDepth folders
-    // down ("Game/PPSA01234-app/sce_sys"). A folder holding an image (.exfat
-    // or .ffpfsc) instead becomes an image game. False when the folder holds
+    // down ("Game/PPSA01234-app/sce_sys"). A folder holding an image (.exfat,
+    // .ffpkg or .ffpfsc) instead becomes an image game. False when the folder holds
     // no game at all (a backport or patch folder, or an empty one): it isn't
     // listed.
     bool read_folder(const std::string &root, NasGame *game)
@@ -639,6 +639,41 @@ struct LibraryLoader::Job
             read_compressed_image(root, game);
             return;
         }
+        if (is_ffpkg_image_name(game->image_path))
+        {
+            Ufs2Reader reader(image_reader(root + game->image_path));
+            std::string why;
+            std::vector<Ufs2File> sce_sys;
+            if (!reader.open(&why) || !reader.find_sce_sys(&sce_sys, &why))
+            {
+                if (!cancelled)
+                    game->note = "couldn't look inside the image: " + why;
+                return;
+            }
+            game->inside = true;
+            if (const Ufs2File *param = find_entry(sce_sys, "param.json"))
+            {
+                std::string json;
+                if (reader.read(*param, kMaxParam, &json, &why))
+                    read_param_json(json, game);
+                else
+                    game->note = "param.json in the image: " + why;
+            }
+            const Ufs2File *cover = find_entry(sce_sys, "icon0.png");
+            for (const Ufs2File &file : sce_sys)
+                if (cover == nullptr && !file.directory && is_cover_name(file.name))
+                    cover = &file;
+            const Ufs2File *art = find_entry(sce_sys, "pic0.png");
+            if (cover == nullptr)
+                cover = art;
+            if (cover != nullptr)
+                game->cover_file.name = cover->name;
+            if (art != nullptr)
+                game->art_file.name = art->name;
+            if (cover == nullptr && game->note.empty())
+                game->note = "the image's sce_sys has no cover picture";
+            return;
+        }
         ExfatReader reader(image_reader(root + game->image_path));
         std::string why;
         std::vector<ExfatFile> sce_sys;
@@ -745,6 +780,25 @@ struct LibraryLoader::Job
                 return false;
             FfpfscReader *reader = open_compressed(root, game.image_path, why);
             if (reader == nullptr || !reader->read(file.name, kMaxIcon, data, why))
+            {
+                *why = file.name + " in the image: " + *why;
+                return false;
+            }
+            return true;
+        }
+        if (game.image && is_ffpkg_image_name(game.image_path))
+        {
+            if (!game.inside)
+                return false;
+            Ufs2Reader reader(image_reader(root + game.image_path));
+            std::vector<Ufs2File> sce_sys;
+            if (!reader.open(why) || !reader.find_sce_sys(&sce_sys, why))
+            {
+                *why = file.name + " in the image: " + *why;
+                return false;
+            }
+            const Ufs2File *inside = find_entry(sce_sys, file.name.c_str());
+            if (inside == nullptr || !reader.read(*inside, kMaxIcon, data, why))
             {
                 *why = file.name + " in the image: " + *why;
                 return false;

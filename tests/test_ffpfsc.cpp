@@ -1,6 +1,6 @@
-// NASBridge - Compressed game images (.ffpfsc): the readers (ffpfsc.cpp,
-// pfs.cpp, ufs2.cpp) on images made by MkPFS and Dump Forge, damaged images,
-// and the library reading them from tests/fake_nas.py.
+// NASBridge - Compressed game images (.ffpfsc) and raw UFS2 (.ffpkg): the
+// readers (ffpfsc.cpp, pfs.cpp, ufs2.cpp) on images made by MkPFS and Dump
+// Forge, damaged images, and the library reading them from tests/fake_nas.py.
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
 //   test_ffpfsc <work folder> <folder of unpacked tests/fixtures images>
@@ -98,9 +98,29 @@ struct Image
     }
 };
 
+// Reuse the real UFS2 image made by Dump Forge and packed by MkPFS. The raw
+// .ffpkg is large mostly because UFS2 is sparse, so materialize its inner
+// stream once instead of adding another binary fixture to the repository.
+std::string raw_ufs2(const std::string &fixtures)
+{
+    Image packed;
+    packed.data = slurp(fixtures + "/mkpfs-ffpkg.ffpfsc");
+    PfsReader outer(packed.reader());
+    std::string why;
+    std::vector<PfsFile> root;
+    if (!outer.open(&why) || !outer.list_root(&root, &why))
+        return {};
+    const PfsFile *image = find_entry(root, "PPSA01234.ffpkg");
+    std::string raw;
+    if (image == nullptr || !outer.read(*image, 1u << 30, &raw, &why))
+        return {};
+    return raw;
+}
+
 // Every fixture opens to the right format, and its sce_sys files come out
 // exactly as they went in, for a few hundred kilobytes of reads.
-void readers(const std::string &fixtures, const std::vector<Expected> &expected)
+void readers(const std::string &fixtures, const std::string &raw,
+             const std::vector<Expected> &expected)
 {
     const struct
     {
@@ -150,6 +170,41 @@ void readers(const std::string &fixtures, const std::vector<Expected> &expected)
                   !reader.read("pic0.png", 1000, &data, &why),
               std::string(image.file) + ": a missing or too-big file is refused");
     }
+
+    Image file;
+    file.data = raw;
+    Ufs2Reader reader(file.reader());
+    std::string why;
+    std::vector<Ufs2File> sce_sys;
+    const bool opened = reader.open(&why) && reader.find_sce_sys(&sce_sys, &why);
+    check(opened, "raw .ffpkg opens as UFS2", why);
+    bool all = opened && sce_sys.size() == expected.size();
+    std::string detail;
+    for (const Expected &want : expected)
+    {
+        const Ufs2File *inside = find_entry(sce_sys, want.name.c_str());
+        std::string data;
+        if (inside == nullptr || !reader.read(*inside, 16u << 20, &data, &why))
+        {
+            all = false;
+            detail += want.name + ": " + why + "; ";
+            continue;
+        }
+        if (data.size() != want.size || crc32(data) != want.crc)
+        {
+            all = false;
+            detail += want.name + " differs; ";
+        }
+    }
+    check(all, "raw .ffpkg: sce_sys read back exactly", detail);
+    check(file.reads < 80 && file.bytes < 2u * 1024u * 1024u,
+          "raw .ffpkg: a few reads, not the whole image",
+          std::to_string(file.reads) + " reads, " + std::to_string(file.bytes) + " bytes");
+    const Ufs2File *picture = find_entry(sce_sys, "pic0.png");
+    std::string data;
+    check(find_entry(sce_sys, "missing.png") == nullptr && picture != nullptr &&
+              !reader.read(*picture, 1000, &data, &why),
+          "raw .ffpkg: a missing or too-big file is refused");
 }
 
 // Damaged images are refused with a reason, never crash (run under the
@@ -241,15 +296,17 @@ void damaged(const std::string &fixtures)
           std::to_string(opened) + " still opened");
 }
 
-// The library over a fake NAS: .ffpfsc games on their own and in a folder
-// are listed with their names, covers and key art; a broken one is listed
-// with why.
-void library(const std::string &work, const std::string &fixtures)
+// The library over a fake NAS: .ffpfsc and raw .ffpkg games on their own and
+// in folders are listed with their names, covers and key art; a broken one is
+// listed with why.
+void library(const std::string &work, const std::string &fixtures, const std::string &raw)
 {
     const std::string g = work + "/nas/games";
     std::system(("rm -rf \"" + work + "\"").c_str());
     spit(g + "/Quest.ffpfsc", slurp(fixtures + "/forge-ffpkg.ffpfsc"));
     spit(g + "/Folder/PPSA01234.ffpfsc", slurp(fixtures + "/mkpfs-exfat.ffpfsc"));
+    spit(g + "/Raw.ffpkg", raw);
+    spit(g + "/RawFolder/PPSA01234.ffpkg", raw);
     spit(g + "/Broken.ffpfsc", std::string(200000, 'x'));
     const std::string control = work + "/control.json";
     spit(control, "{}");
@@ -274,8 +331,8 @@ void library(const std::string &work, const std::string &fixtures)
     probe.start(connection, true);
     for (int i = 0; i < 400 && probe.running(); ++i)
         sleep_ms(25);
-    check(probe.result().detail == "Found 3 games: all .ffpfsc games.", "Test connection counts them",
-          probe.result().detail);
+    check(probe.result().detail == "Found 5 games: 2 .ffpkg games and 3 .ffpfsc games.",
+          "Test connection counts them", probe.result().detail);
 
     LibraryLoader loader;
     loader.start(connection, {});
@@ -305,10 +362,13 @@ void library(const std::string &work, const std::string &fixtures)
     };
     const NasGame *quest = find("Quest.ffpfsc");
     const NasGame *folder = find("Folder");
+    const NasGame *raw_game = find("Raw.ffpkg");
+    const NasGame *raw_folder = find("RawFolder");
     const NasGame *broken = find("Broken.ffpfsc");
-    check(games.size() == 3 && quest != nullptr && folder != nullptr && broken != nullptr,
-          "every .ffpfsc is listed", std::to_string(games.size()) + " games");
-    for (const NasGame *game : {quest, folder})
+    check(games.size() == 5 && quest != nullptr && folder != nullptr && raw_game != nullptr &&
+              raw_folder != nullptr && broken != nullptr,
+          "every .ffpfsc and .ffpkg is listed", std::to_string(games.size()) + " games");
+    for (const NasGame *game : {quest, folder, raw_game, raw_folder})
     {
         if (game == nullptr)
             continue;
@@ -323,17 +383,23 @@ void library(const std::string &work, const std::string &fixtures)
     if (folder != nullptr)
         check(folder->image_path == "Folder/PPSA01234.ffpfsc", "an image in a folder is found",
               folder->image_path);
+    if (raw_folder != nullptr)
+        check(raw_folder->image_path == "RawFolder/PPSA01234.ffpkg",
+              "a raw UFS2 image in a folder is found", raw_folder->image_path);
     if (broken != nullptr)
         check(broken->image && !broken->inside &&
                   broken->note.find("compressed image") != std::string::npos,
               "a broken image is listed with why", broken->note);
-    check(covers == 2, "both covers reach the screen", std::to_string(covers));
+    check(covers == 4, "all four covers reach the screen", std::to_string(covers));
 
-    // The key art, fetched again when its saved copy is gone.
-    if (quest != nullptr)
+    // The key art, fetched again when its saved copy is gone, for compressed
+    // and raw UFS2 images alike.
+    for (const NasGame *game : {quest, raw_game})
     {
-        std::remove(art_path(quest->entry).c_str());
-        loader.start_key_art(connection, *quest);
+        if (game == nullptr)
+            continue;
+        std::remove(art_path(game->entry).c_str());
+        loader.start_key_art(connection, *game);
         bool art = false;
         finished = false;
         for (int i = 0; i < 400 && !finished; ++i)
@@ -348,12 +414,12 @@ void library(const std::string &work, const std::string &fixtures)
             }
             sleep_ms(25);
         }
-        check(art, "the key art is read from the image again");
+        check(art, game->entry + ": the key art is read from the image again");
     }
 
     // A second load takes them from the cache, unchanged.
     std::vector<NasGame> saved;
-    check(load_library(connection, &saved) && saved.size() == 3, "the cache holds them");
+    check(load_library(connection, &saved) && saved.size() == 5, "the cache holds them");
     loader.start(connection, saved);
     std::vector<NasGame> again;
     finished = false;
@@ -369,7 +435,7 @@ void library(const std::string &work, const std::string &fixtures)
         }
         sleep_ms(25);
     }
-    bool same = again.size() == 3;
+    bool same = again.size() == 5;
     for (const NasGame &game : again)
         same = same && (game.entry == "Broken.ffpfsc" || game.title == "Fixture Quest");
     check(same, "the second load lists them the same");
@@ -397,9 +463,12 @@ int main(int argc, char **argv)
         expected.push_back({name, size, static_cast<std::uint32_t>(std::strtoul(crc.c_str(), nullptr, 16))});
     check(expected.size() == 3, "the fixtures' expected files are there");
 
-    readers(fixtures, expected);
+    const std::string raw = raw_ufs2(fixtures);
+    check(!raw.empty(), "the valid raw UFS2 fixture is extracted from MkPFS's container");
+
+    readers(fixtures, raw, expected);
     damaged(fixtures);
-    library(work, fixtures);
+    library(work, fixtures, raw);
 
     std::printf("%s\n", g_failures == 0 ? "ALL PASSED" : "SOME FAILED");
     return g_failures == 0 ? 0 : 1;
